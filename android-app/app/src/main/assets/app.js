@@ -385,7 +385,164 @@
     drawMotionChart();
   });
 
-  // ==================== 小红书分享链接解析 (支持 PC 服务端 + 安卓原生 APK 双引擎) ====================
+  // ==================== 小红书分享链接解析 (PC 服务端 + 安卓原生 APK + GitHub Pages 纯前端云解析三引擎) ====================
+  async function fetchHtmlViaCloudProxies(targetUrl) {
+    const proxies = [
+      async () => {
+        const r = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(targetUrl)}`);
+        if (!r.ok) throw new Error("allorigins status " + r.status);
+        const j = await r.json();
+        return j.contents || "";
+      },
+      async () => {
+        const r = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`);
+        if (!r.ok) throw new Error("codetabs status " + r.status);
+        return await r.text();
+      },
+      async () => {
+        const r = await fetch(`https://corsproxy.io/?url=${encodeURIComponent(targetUrl)}`);
+        if (!r.ok) throw new Error("corsproxy status " + r.status);
+        return await r.text();
+      }
+    ];
+
+    for (const fn of proxies) {
+      try {
+        const html = await fn();
+        if (html && (html.includes("og:video") || html.includes("masterUrl") || html.includes("og:image") || html.includes("xiaohongshu"))) {
+          return html;
+        }
+      } catch {}
+    }
+    return "";
+  }
+
+  async function fetchVideoBlobWithFallback(rawVideoUrl) {
+    const httpsUrl = rawVideoUrl.replace(/^http:\/\//i, "https://");
+    const candidates = [
+      () => fetch(httpsUrl, { referrerPolicy: "no-referrer" }),
+      () => fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(httpsUrl)}`),
+      () => fetch(`https://corsproxy.io/?url=${encodeURIComponent(httpsUrl)}`)
+    ];
+
+    for (const getResp of candidates) {
+      try {
+        const resp = await getResp();
+        if (resp.ok) {
+          const blob = await resp.blob();
+          if (blob.size > 10000) {
+            return URL.createObjectURL(blob);
+          }
+        }
+      } catch {}
+    }
+    throw new Error("视频流跨域拉取失败");
+  }
+
+  async function parseXhsInBrowserCloud(inputText) {
+    const urlMatch = inputText.match(/https?:\/\/[^\s"'<>]+/);
+    if (!urlMatch) {
+      return { ok: false, error: "未能在输入文本中识别到有效链接（支持 xhslink.com 或 xiaohongshu.com 链接）" };
+    }
+    const targetUrl = urlMatch[0].replace(/[，。！？,.!)】\]]+$/g, "");
+
+    if (/\.mp4(\?|$)/i.test(targetUrl)) {
+      showStatus("正在通过浏览器下载直链视频流...", "info");
+      const blobUrl = await fetchVideoBlobWithFallback(targetUrl);
+      return {
+        ok: true,
+        mode: "video",
+        title: "小红书直链视频",
+        videoUrl: blobUrl
+      };
+    }
+
+    showStatus("🌐 当前为 GitHub Pages 在线版，正在通过云端跨域节点解析小红书链接...", "info");
+    const html = await fetchHtmlViaCloudProxies(targetUrl);
+    if (!html) {
+      return {
+        ok: false,
+        error: "在线跨域节点未能获取到该链接内容（可能触发了小红书网页端防爬验证）。建议：① 在电脑端双击「启动翻页扒图工具.bat」或手机安装 APK 解析；或 ② 先将视频保存/录屏到相册，再点击左侧「选择手机相册视频」直接扒图！"
+      };
+    }
+
+    let title = "小红书笔记";
+    const titleMatch =
+      html.match(/<meta\s+name="og:title"\s+content="([^"]+)"/i) ||
+      html.match(/<title>([^<]+)<\/title>/i);
+    if (titleMatch) {
+      title = titleMatch[1].replace(/\s*-\s*小红书.*$/, "").trim() || title;
+    }
+
+    let videoUrl = "";
+    const ogVideoMatch = html.match(/<meta\s+name="og:video"\s+content="([^"]+)"/i);
+    if (ogVideoMatch) {
+      videoUrl = ogVideoMatch[1].replace(/&amp;/g, "&");
+    }
+    if (!videoUrl) {
+      const masterMatch = html.match(/"masterUrl"\s*:\s*"([^"]+)"/);
+      if (masterMatch) {
+        videoUrl = masterMatch[1]
+          .replace(/\\u002F/g, "/")
+          .replace(/\\\//g, "/")
+          .replace(/&amp;/g, "&");
+      }
+    }
+    if (!videoUrl) {
+      const keyMatch = html.match(/"originVideoKey"\s*:\s*"([^"]+)"/);
+      if (keyMatch) {
+        const key = keyMatch[1].replace(/\\u002F/g, "/").replace(/\\\//g, "/");
+        videoUrl = `https://sns-video-bd.xhscdn.com/${key}`;
+      }
+    }
+
+    if (videoUrl) {
+      showStatus(`已解析到《${title}》视频地址，正在拉取高清视频流到浏览器内存...`, "info");
+      try {
+        const blobUrl = await fetchVideoBlobWithFallback(videoUrl);
+        return {
+          ok: true,
+          mode: "video",
+          title,
+          videoUrl: blobUrl
+        };
+      } catch {
+        return {
+          ok: false,
+          error: `已解析出无水印视频直链（${videoUrl}），但浏览器跨域下载被拦截。你可以复制该直链下载视频后，选择本地视频进行扒图！`
+        };
+      }
+    }
+
+    const ogImageMatches = [...html.matchAll(/<meta\s+name="og:image"\s+content="([^"]+)"/gi)];
+    if (ogImageMatches.length > 0) {
+      const images = ogImageMatches
+        .map((m, idx) => {
+          const raw = m[1].replace(/&amp;/g, "&").replace(/^http:\/\//i, "https://");
+          return {
+            index: idx + 1,
+            originalUrl: raw,
+            proxyUrl: `https://wsrv.nl/?url=${encodeURIComponent(raw)}`
+          };
+        })
+        .filter(item => item.originalUrl.startsWith("http"));
+
+      if (images.length > 0) {
+        return {
+          ok: true,
+          mode: "images",
+          title,
+          images
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      error: "小红书对该链接启用了登录/验证码保护，公共云节点无法直接读取。建议：① 先在手机上保存视频或录屏，再用左侧「选择手机相册视频」（100% 浏览器本地扒图，不受任何限制）；或 ② 在电脑上运行「启动翻页扒图工具.bat」配置 Cookie 解析！"
+    };
+  }
+
   btnParseUrl.addEventListener("click", async () => {
     const text = xhsUrlInput.value.trim();
     if (!text) {
@@ -398,24 +555,38 @@
     showStatus("正在解析小红书链接并获取无水印媒体资源，请稍候...", "info");
 
     try {
-      let data;
+      let data = null;
+
       if (isAndroidNativeApp && window.AndroidBridge.parseXhsShare) {
         const jsonStr = window.AndroidBridge.parseXhsShare(text, xhsCookieInput.value.trim());
         data = JSON.parse(jsonStr);
       } else {
-        const resp = await fetch("/api/parse-xhs", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text,
-            cookie: xhsCookieInput.value.trim()
-          })
-        });
-        data = await resp.json();
+        // 先尝试请求本地 server.ps1 服务；若在 GitHub Pages 等静态网站则返回 404/405，自动切换纯前端云端跨域解析
+        let localServerAvailable = false;
+        if (location.protocol.startsWith("http") && !location.hostname.endsWith("github.io")) {
+          try {
+            const resp = await fetch("/api/parse-xhs", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                text,
+                cookie: xhsCookieInput.value.trim()
+              })
+            });
+            if (resp.ok) {
+              data = await resp.json();
+              localServerAvailable = true;
+            }
+          } catch {}
+        }
+
+        if (!localServerAvailable) {
+          data = await parseXhsInBrowserCloud(text);
+        }
       }
 
-      if (!data.ok) {
-        showStatus(data.error || "解析失败", "error");
+      if (!data || !data.ok) {
+        showStatus((data && data.error) || "解析失败", "error");
         return;
       }
 
@@ -429,10 +600,7 @@
         switchMobileTab("gallery");
       }
     } catch (err) {
-      showStatus(
-        "当前处于纯离线单文件模式或未连接本地解析服务。请直接从手机相册选择录屏/下载好的视频文件进行扒图！",
-        "error"
-      );
+      showStatus(`解析出错: ${err.message}。建议直接选择手机相册或电脑本地已下载的视频文件进行扒图！`, "error");
     } finally {
       btnParseUrl.disabled = false;
       btnParseUrl.textContent = "解析载入";
@@ -1220,37 +1388,74 @@
     if (selected.length === 0) return;
 
     const ext = exportFormatSelect.value === "jpg" ? "jpg" : "png";
-    const folderName = exportNameInput.value.trim() || "小红书翻页图集";
+    const folderName = (exportNameInput.value.trim() || "小红书翻页图集").replace(/[\\/:*?"<>|]/g, "_");
 
     btnSaveToFolder.disabled = true;
     btnSaveToFolder.textContent = "正在写入磁盘...";
 
     try {
-      const payload = {
-        folderName,
-        openExplorer: true,
-        images: selected.map((p, idx) => ({
-          filename: `page_${String(idx + 1).padStart(2, "0")}.${ext}`,
-          dataUrl: p.dataUrl
-        }))
-      };
+      // 1. 若在本地 server.ps1 环境下，优先调用本地接口直接写入 exports 目录并自动弹出资源管理器
+      let savedViaLocalServer = false;
+      if (location.protocol.startsWith("http") && !location.hostname.endsWith("github.io")) {
+        try {
+          const payload = {
+            folderName,
+            openExplorer: true,
+            images: selected.map((p, idx) => ({
+              filename: `page_${String(idx + 1).padStart(2, "0")}.${ext}`,
+              dataUrl: p.dataUrl
+            }))
+          };
 
-      const resp = await fetch("/api/save-folder", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      const res = await resp.json();
-      if (res.ok) {
+          const resp = await fetch("/api/save-folder", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          if (resp.ok) {
+            const res = await resp.json();
+            if (res.ok) {
+              exportResultBanner.innerHTML = `
+                <span>🎉 已成功将 <strong>${res.savedCount}</strong> 张高清图片导出至本地目录：<code>${res.folderPath}</code>（已自动打开文件夹）</span>
+              `;
+              exportResultBanner.classList.remove("hidden");
+              savedViaLocalServer = true;
+            }
+          }
+        } catch {}
+      }
+
+      if (savedViaLocalServer) return;
+
+      // 2. 若在 GitHub Pages 在线网页端，调用浏览器原生 File System Access API 直接写入用户选择的本地文件夹
+      if (typeof window.showDirectoryPicker === "function") {
+        const rootHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+        const subDirHandle = await rootHandle.getDirectoryHandle(folderName, { create: true });
+
+        for (let i = 0; i < selected.length; i++) {
+          const fname = `page_${String(i + 1).padStart(2, "0")}.${ext}`;
+          const fileHandle = await subDirHandle.getFileHandle(fname, { create: true });
+          const writable = await fileHandle.createWritable();
+          const base64 = selected[i].dataUrl.split(",")[1];
+          const bin = atob(base64);
+          const bytes = new Uint8Array(bin.length);
+          for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+          await writable.write(bytes);
+          await writable.close();
+        }
+
         exportResultBanner.innerHTML = `
-          <span>🎉 已成功将 <strong>${res.savedCount}</strong> 张高清图片导出至本地目录：<code>${res.folderPath}</code>（已自动打开文件夹）</span>
+          <span>🎉 已直接将 <strong>${selected.length}</strong> 张高清图片写入你选择的本地文件夹 <code>${folderName}/</code> 下！</span>
         `;
         exportResultBanner.classList.remove("hidden");
-      } else {
-        alert("导出失败: " + (res.error || "未知错误"));
+        return;
       }
+
+      // 3. 兜底：若浏览器不支持目录选择器，自动触发 ZIP 打包下载
+      btnDownloadZip.click();
     } catch (err) {
-      alert("本地服务通信失败，请使用「打包下载 ZIP」或「批量存到手机相册」: " + err.message);
+      if (err && err.name === "AbortError") return;
+      alert("导出文件夹出错，建议点击右侧「📦 打包下载 ZIP」: " + err.message);
     } finally {
       btnSaveToFolder.disabled = false;
       btnSaveToFolder.textContent = "📂 导出到电脑文件夹";
