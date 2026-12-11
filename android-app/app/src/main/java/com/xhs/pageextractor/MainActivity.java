@@ -31,6 +31,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Iterator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -212,6 +213,83 @@ public class MainActivity extends Activity {
             return false;
         }
 
+        private String fetchHtmlString(String urlStr, String ua, String cookie) {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(15000);
+                conn.setRequestProperty("User-Agent", ua);
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                if (cookie != null && !cookie.trim().isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookie.trim());
+                }
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        sb.append(line).append("\n");
+                    }
+                }
+                return sb.toString();
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        private JSONObject extractNoteFromHtml(String html) {
+            if (html == null || html.isEmpty()) return null;
+            Matcher m = Pattern.compile("window\\.__INITIAL_STATE__\\s*=\\s*(\\{.*?\\})\\s*</script>", Pattern.DOTALL).matcher(html);
+            if (!m.find()) return null;
+            try {
+                String jsonStr = m.group(1).replaceAll(":\\s*undefined\\b", ":null");
+                JSONObject state = new JSONObject(jsonStr);
+                JSONObject noteDataWrap = state.optJSONObject("noteData");
+                if (noteDataWrap != null) {
+                    JSONObject dataObj = noteDataWrap.optJSONObject("data");
+                    if (dataObj != null && dataObj.optJSONObject("noteData") != null) {
+                        return dataObj.optJSONObject("noteData");
+                    }
+                }
+                JSONObject noteWrap = state.optJSONObject("note");
+                if (noteWrap != null && noteWrap.optJSONObject("noteDetailMap") != null) {
+                    JSONObject map = noteWrap.optJSONObject("noteDetailMap");
+                    Iterator<String> keys = map.keys();
+                    while (keys.hasNext()) {
+                        JSONObject entry = map.optJSONObject(keys.next());
+                        if (entry != null && entry.optJSONObject("note") != null) {
+                            return entry.optJSONObject("note");
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+            return null;
+        }
+
+        private boolean downloadFileTo(String urlStr, File destFile, String ua) {
+            if (urlStr == null || urlStr.isEmpty()) return false;
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(20000);
+                conn.setRequestProperty("User-Agent", ua);
+                conn.setRequestProperty("Referer", "https://www.xiaohongshu.com/");
+                if (conn.getResponseCode() >= 400) return false;
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(destFile)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                }
+                return destFile.length() > 512;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
         @JavascriptInterface
         public String parseXhsShare(String inputText, String cookie) {
             JSONObject res = new JSONObject();
@@ -223,84 +301,121 @@ public class MainActivity extends Activity {
                     return res.toString();
                 }
                 String targetUrl = urlMatcher.group(0).replaceAll("[，。！？,.!)】\\]]+$", "");
+                String mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
+                String desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-                HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
-                conn.setInstanceFollowRedirects(true);
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(15000);
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
-                if (cookie != null && !cookie.trim().isEmpty()) {
-                    conn.setRequestProperty("Cookie", cookie.trim());
+                String fetchUrl = targetUrl;
+                Matcher expM = Pattern.compile("xiaohongshu\\.com/explore/([a-zA-Z0-9]+)(.*)").matcher(fetchUrl);
+                if (expM.find()) {
+                    fetchUrl = "https://www.xiaohongshu.com/discovery/item/" + expM.group(1) + expM.group(2);
                 }
 
-                StringBuilder htmlBuilder = new StringBuilder();
-                try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        htmlBuilder.append(line).append("\n");
+                String html = fetchHtmlString(fetchUrl, mobileUA, cookie);
+                JSONObject noteObj = extractNoteFromHtml(html);
+                if (noteObj == null) {
+                    String html2 = fetchHtmlString(targetUrl, desktopUA, cookie);
+                    JSONObject noteObj2 = extractNoteFromHtml(html2);
+                    if (noteObj2 != null) {
+                        noteObj = noteObj2;
+                        html = html2;
                     }
                 }
-                String html = htmlBuilder.toString();
 
                 String title = "小红书翻页笔记";
-                Matcher tm = Pattern.compile("<meta\\s+name=\"og:title\"\\s+content=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE).matcher(html);
-                if (tm.find()) {
-                    title = tm.group(1).replaceAll("\\s*-\\s*小红书.*$", "").trim();
-                }
-
-                String videoUrl = null;
-                Matcher vm = Pattern.compile("<meta\\s+name=\"og:video\"\\s+content=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE).matcher(html);
-                if (vm.find()) {
-                    videoUrl = vm.group(1).replace("&amp;", "&");
-                }
-                if (videoUrl == null || videoUrl.isEmpty()) {
-                    Matcher mm = Pattern.compile("\"masterUrl\"\\s*:\\s*\"([^\"]+)\"").matcher(html);
-                    if (mm.find()) {
-                        videoUrl = mm.group(1).replace("\\u002F", "/").replace("\\/", "/").replace("&amp;", "&");
+                if (noteObj != null && !noteObj.optString("title", "").trim().isEmpty()) {
+                    title = noteObj.optString("title").trim();
+                } else {
+                    Matcher tm = Pattern.compile("<meta\\s+name=\"og:title\"\\s+content=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE).matcher(html);
+                    if (tm.find()) {
+                        title = tm.group(1).replaceAll("\\s*-\\s*小红书.*$", "").trim();
                     }
                 }
 
-                if (videoUrl != null && !videoUrl.isEmpty()) {
-                    File localVideo = new File(getCacheDir(), "xhs_parsed.mp4");
-                    HttpURLConnection vConn = (HttpURLConnection) new URL(videoUrl).openConnection();
-                    vConn.setRequestProperty("User-Agent", "Mozilla/5.0");
-                    vConn.setRequestProperty("Referer", "https://www.xiaohongshu.com/");
-                    try (InputStream in = vConn.getInputStream();
-                         FileOutputStream out = new FileOutputStream(localVideo)) {
-                        byte[] buf = new byte[65536];
-                        int n;
-                        while ((n = in.read(buf)) > 0) {
-                            out.write(buf, 0, n);
+                if (noteObj != null) {
+                    String originVideoKey = "";
+                    JSONObject vObj = noteObj.optJSONObject("video");
+                    if (vObj != null && vObj.optJSONObject("consumer") != null) {
+                        originVideoKey = vObj.optJSONObject("consumer").optString("originVideoKey", "");
+                    }
+                    boolean isSlides = originVideoKey.startsWith("slides_simulate_post/");
+                    JSONArray imageList = noteObj.optJSONArray("imageList");
+                    String noteType = noteObj.optString("type", "");
+
+                    // 优先提取无水印 4K 原图（支持翻页配乐影集 slides_simulate_post 和图文笔记）
+                    if (imageList != null && imageList.length() > 0 && (imageList.length() >= 2 || "normal".equals(noteType) || isSlides)) {
+                        JSONArray outImgs = new JSONArray();
+                        for (int i = 0; i < imageList.length(); i++) {
+                            JSONObject imgObj = imageList.optJSONObject(i);
+                            if (imgObj == null) continue;
+                            String rawUrl = imgObj.optString("urlDefault", imgObj.optString("url", imgObj.optString("urlPre", "")));
+                            String key = imgObj.optString("fileId", imgObj.optString("traceId", "")).replaceAll("^/+", "");
+                            if (key.isEmpty()) {
+                                Matcher km = Pattern.compile("xhscdn\\.com/\\d+/[a-f0-9]+/([^!?]+)").matcher(rawUrl);
+                                if (km.find()) key = km.group(1).replaceAll("^/+", "");
+                            }
+                            File localImg = new File(getCacheDir(), "xhs_img_" + System.currentTimeMillis() + "_" + i + ".img");
+                            boolean ok = false;
+                            if (!key.isEmpty()) {
+                                ok = downloadFileTo("https://sns-img-bd.xhscdn.com/" + key, localImg, desktopUA);
+                                if (!ok) ok = downloadFileTo("https://ci.xiaohongshu.com/" + key + "?imageView2/2/w/0/format/png", localImg, desktopUA);
+                            }
+                            if (!ok && !rawUrl.isEmpty()) {
+                                ok = downloadFileTo(rawUrl, localImg, desktopUA);
+                            }
+                            if (ok) {
+                                JSONObject item = new JSONObject();
+                                item.put("originalUrl", "file://" + localImg.getAbsolutePath());
+                                item.put("width", imgObj.optInt("width", 0));
+                                item.put("height", imgObj.optInt("height", 0));
+                                outImgs.put(item);
+                            }
+                        }
+                        if (outImgs.length() > 0) {
+                            res.put("ok", true);
+                            res.put("mode", "images");
+                            res.put("isSlidesNote", isSlides);
+                            res.put("title", title);
+                            res.put("images", outImgs);
+                            return res.toString();
                         }
                     }
 
-                    res.put("ok", true);
-                    res.put("mode", "video");
-                    res.put("title", title);
-                    res.put("videoUrl", "file://" + localVideo.getAbsolutePath());
-                    return res.toString();
-                }
-
-                Matcher im = Pattern.compile("<meta\\s+name=\"og:image\"\\s+content=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE).matcher(html);
-                JSONArray imgArr = new JSONArray();
-                while (im.find()) {
-                    String imgUrl = im.group(1).replace("&amp;", "&");
-                    if (imgUrl.startsWith("http")) {
-                        JSONObject item = new JSONObject();
-                        item.put("originalUrl", imgUrl);
-                        imgArr.put(item);
+                    // 真正的视频笔记：优先下载无水印原画流 originVideoKey，并缓存 h264 备用流
+                    String primaryPath = "";
+                    String fallbackPath = "";
+                    if (!originVideoKey.isEmpty()) {
+                        File cleanVid = new File(getCacheDir(), "xhs_clean.mp4");
+                        if (downloadFileTo("https://sns-video-bd.xhscdn.com/" + originVideoKey.replaceAll("^/+", ""), cleanVid, desktopUA)) {
+                            primaryPath = "file://" + cleanVid.getAbsolutePath();
+                        }
                     }
-                }
-                if (imgArr.length() > 0) {
-                    res.put("ok", true);
-                    res.put("mode", "images");
-                    res.put("title", title);
-                    res.put("images", imgArr);
-                    return res.toString();
+                    String h264Url = "";
+                    if (vObj != null && vObj.optJSONObject("media") != null && vObj.optJSONObject("media").optJSONObject("stream") != null) {
+                        JSONObject stream = vObj.optJSONObject("media").optJSONObject("stream");
+                        JSONArray h264Arr = stream.optJSONArray("h264");
+                        if (h264Arr != null && h264Arr.length() > 0) {
+                            h264Url = h264Arr.optJSONObject(0).optString("masterUrl", "");
+                        }
+                    }
+                    if (!h264Url.isEmpty()) {
+                        File h264Vid = new File(getCacheDir(), "xhs_h264.mp4");
+                        if (downloadFileTo(h264Url, h264Vid, desktopUA)) {
+                            if (primaryPath.isEmpty()) primaryPath = "file://" + h264Vid.getAbsolutePath();
+                            else fallbackPath = "file://" + h264Vid.getAbsolutePath();
+                        }
+                    }
+                    if (!primaryPath.isEmpty()) {
+                        res.put("ok", true);
+                        res.put("mode", "video");
+                        res.put("title", title);
+                        res.put("videoUrl", primaryPath);
+                        res.put("fallbackVideoUrl", fallbackPath);
+                        return res.toString();
+                    }
                 }
 
                 res.put("ok", false);
-                res.put("error", "未提取到视频流（可能触发了网页登录验证，可配置 Cookie 或直接从手机相册选择录屏/下载的视频）");
+                res.put("error", "未提取到无水印原图或视频流（可能触发了网页登录验证，可配置 Cookie 或直接从手机相册选择录屏/下载的视频）");
             } catch (Exception e) {
                 try {
                     res.put("ok", false);

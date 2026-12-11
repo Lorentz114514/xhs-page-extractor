@@ -42,6 +42,7 @@
   const rngFixedInterval = document.getElementById("rngFixedInterval");
   const rngCropTop = document.getElementById("rngCropTop");
   const rngCropBottom = document.getElementById("rngCropBottom");
+  const chkAutoTrimBlack = document.getElementById("chkAutoTrimBlack");
 
   const valSampleStep = document.getElementById("valSampleStep");
   const valMotionThresh = document.getElementById("valMotionThresh");
@@ -310,8 +311,16 @@
     loadVideoSource(objUrl, cleanName, false);
   }
 
-  function loadVideoSource(url, title, autoStart = false) {
+  function loadVideoSource(url, title, autoStart = false, fallbackUrl = "") {
     switchMobileTab("workspace");
+    let usedFallback = false;
+    videoPlayer.onerror = () => {
+      if (!usedFallback && fallbackUrl) {
+        usedFallback = true;
+        videoPlayer.src = fallbackUrl;
+        videoPlayer.load();
+      }
+    };
     videoPlayer.src = url;
     videoPlayer.load();
     currentVideoTitle.textContent = `📺 ${title}`;
@@ -323,6 +332,12 @@
       const dur = videoPlayer.duration;
       const w = videoPlayer.videoWidth;
       const h = videoPlayer.videoHeight;
+      if ((w === 0 || h === 0) && !usedFallback && fallbackUrl) {
+        usedFallback = true;
+        videoPlayer.src = fallbackUrl;
+        videoPlayer.load();
+        return;
+      }
       videoMetaBadge.textContent = `${w}×${h} · 时长 ${dur.toFixed(1)}s`;
       btnStartExtract.disabled = false;
       btnStepBack.disabled = false;
@@ -439,12 +454,72 @@
     throw new Error("视频流跨域拉取失败");
   }
 
+  function normalizeCookieInput(raw) {
+    const trimmed = (raw || "").trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("[")) {
+      try {
+        const arr = JSON.parse(trimmed);
+        if (Array.isArray(arr)) {
+          const pairs = arr
+            .filter(c => c && c.name && c.value !== undefined)
+            .map(c => `${c.name}=${c.value}`);
+          if (pairs.length > 0) return pairs.join("; ");
+        }
+      } catch {}
+    }
+    return trimmed.replace(/[\r\n]+/g, "");
+  }
+
+  function extractCleanXhsImageUrlFromItem(item) {
+    const raw = (item.urlDefault || item.url || item.urlPre || (item.infoList && item.infoList[0] && item.infoList[0].url) || "")
+      .replace(/&amp;/g, "&")
+      .replace(/\\u002F/g, "/")
+      .replace(/\\\//g, "/");
+    let key = (item.fileId || item.traceId || "").replace(/^\/+/, "");
+    if (!key) {
+      const m = raw.match(/xhscdn\.com\/\d+\/[a-f0-9]+\/([^!?]+)/) || raw.match(/xiaohongshu\.com\/([^!?]+)/);
+      if (m) key = m[1].replace(/^\/+/, "");
+    }
+    if (key) {
+      const cleanUrl = `https://sns-img-bd.xhscdn.com/${key}`;
+      return {
+        originalUrl: cleanUrl,
+        proxyUrl: `https://wsrv.nl/?url=${encodeURIComponent(cleanUrl)}&output=png`,
+        fallbackUrl: raw
+      };
+    }
+    return {
+      originalUrl: raw,
+      proxyUrl: `https://wsrv.nl/?url=${encodeURIComponent(raw.replace(/^http:\/\//i, "https://"))}&output=png`,
+      fallbackUrl: raw
+    };
+  }
+
+  function tryExtractInitialStateNote(html) {
+    const m = html.match(/window\.__INITIAL_STATE__\s*=\s*(\{[\s\S]*?\})\s*<\/script>/);
+    if (!m) return null;
+    try {
+      const state = JSON.parse(m[1].replace(/:\s*undefined\b/g, ":null"));
+      if (state.noteData && state.noteData.data && state.noteData.data.noteData) {
+        return state.noteData.data.noteData;
+      }
+      if (state.note && state.note.noteDetailMap) {
+        const vals = Object.values(state.note.noteDetailMap);
+        for (const v of vals) {
+          if (v && v.note) return v.note;
+        }
+      }
+    } catch {}
+    return null;
+  }
+
   async function parseXhsInBrowserCloud(inputText) {
     const urlMatch = inputText.match(/https?:\/\/[^\s"'<>]+/);
     if (!urlMatch) {
       return { ok: false, error: "未能在输入文本中识别到有效链接（支持 xhslink.com 或 xiaohongshu.com 链接）" };
     }
-    const targetUrl = urlMatch[0].replace(/[，。！？,.!)】\]]+$/g, "");
+    let targetUrl = urlMatch[0].replace(/[，。！？,.!)】\]]+$/g, "");
 
     if (/\.mp4(\?|$)/i.test(targetUrl)) {
       showStatus("正在通过浏览器下载直链视频流...", "info");
@@ -457,27 +532,68 @@
       };
     }
 
+    // 将 /explore/<id> 转为 /discovery/item/<id> 提高免登录解析成功率
+    const expMatch = targetUrl.match(/xiaohongshu\.com\/explore\/([a-zA-Z0-9]+)(.*)/);
+    if (expMatch) {
+      targetUrl = `https://www.xiaohongshu.com/discovery/item/${expMatch[1]}${expMatch[2]}`;
+    }
+
     showStatus("🌐 当前为 GitHub Pages 在线版，正在通过云端跨域节点解析小红书链接...", "info");
     const html = await fetchHtmlViaCloudProxies(targetUrl);
     if (!html) {
       return {
         ok: false,
-        error: "在线跨域节点未能获取到该链接内容（可能触发了小红书网页端防爬验证）。建议：① 在电脑端双击「启动翻页扒图工具.bat」或手机安装 APK 解析；或 ② 先将视频保存/录屏到相册，再点击左侧「选择手机相册视频」直接扒图！"
+        error: "在线跨域节点未能获取到该链接内容（可能触发了小红书网页端防爬验证）。建议：① 在电脑端双击「启动翻页扒图工具.bat」或手机安装 APK 解析（现已支持多数链接免 Cookie 直出 4K 原图）；或 ② 先将视频保存/录屏到相册，再点击左侧「选择手机相册视频」直接扒图！"
       };
     }
 
-    let title = "小红书笔记";
-    const titleMatch =
-      html.match(/<meta\s+name="og:title"\s+content="([^"]+)"/i) ||
-      html.match(/<title>([^<]+)<\/title>/i);
-    if (titleMatch) {
-      title = titleMatch[1].replace(/\s*-\s*小红书.*$/, "").trim() || title;
+    const noteObj = tryExtractInitialStateNote(html);
+    let title = (noteObj && noteObj.title) || "小红书笔记";
+    if (title === "小红书笔记") {
+      const titleMatch =
+        html.match(/<meta\s+name="og:title"\s+content="([^"]+)"/i) ||
+        html.match(/<title>([^<]+)<\/title>/i);
+      if (titleMatch) {
+        title = titleMatch[1].replace(/\s*-\s*小红书.*$/, "").trim() || title;
+      }
     }
 
+    // 优先提取结构化 4K 无水印原图列表（包括翻页配乐影集 slides_simulate_post 和图文笔记）
+    if (noteObj) {
+      const originKey = (noteObj.video && noteObj.video.consumer && noteObj.video.consumer.originVideoKey) || "";
+      const isSlides = originKey.startsWith("slides_simulate_post/");
+      const imgList = noteObj.imageList || [];
+      if (imgList.length > 0 && (imgList.length >= 2 || noteObj.type === "normal" || isSlides)) {
+        const images = imgList
+          .map((item, idx) => ({
+            index: idx + 1,
+            width: item.width || 0,
+            height: item.height || 0,
+            ...extractCleanXhsImageUrlFromItem(item)
+          }))
+          .filter(it => it.originalUrl);
+        if (images.length > 0) {
+          return {
+            ok: true,
+            mode: "images",
+            isSlidesNote: isSlides,
+            title,
+            images
+          };
+        }
+      }
+    }
+
+    // 真正的视频笔记：优先 originVideoKey 无水印原流，其次 masterUrl
     let videoUrl = "";
-    const ogVideoMatch = html.match(/<meta\s+name="og:video"\s+content="([^"]+)"/i);
-    if (ogVideoMatch) {
-      videoUrl = ogVideoMatch[1].replace(/&amp;/g, "&");
+    const keyMatch = html.match(/"originVideoKey"\s*:\s*"([^"]+)"/);
+    if (keyMatch) {
+      const key = keyMatch[1].replace(/\\u002F/g, "/").replace(/\\\//g, "/").replace(/^\/+/, "");
+      videoUrl = `https://sns-video-bd.xhscdn.com/${key}`;
+    }
+    if (!videoUrl) {
+      const ogVideoMatch = html.match(/<meta\s+name="og:video"\s+content="([^"]+)"/i);
+      if (ogVideoMatch) videoUrl = ogVideoMatch[1].replace(/&amp;/g, "&");
     }
     if (!videoUrl) {
       const masterMatch = html.match(/"masterUrl"\s*:\s*"([^"]+)"/);
@@ -488,16 +604,9 @@
           .replace(/&amp;/g, "&");
       }
     }
-    if (!videoUrl) {
-      const keyMatch = html.match(/"originVideoKey"\s*:\s*"([^"]+)"/);
-      if (keyMatch) {
-        const key = keyMatch[1].replace(/\\u002F/g, "/").replace(/\\\//g, "/");
-        videoUrl = `https://sns-video-bd.xhscdn.com/${key}`;
-      }
-    }
 
     if (videoUrl) {
-      showStatus(`已解析到《${title}》视频地址，正在拉取高清视频流到浏览器内存...`, "info");
+      showStatus(`已解析到《${title}》无水印视频源，正在拉取高清视频流...`, "info");
       try {
         const blobUrl = await fetchVideoBlobWithFallback(videoUrl);
         return {
@@ -509,37 +618,14 @@
       } catch {
         return {
           ok: false,
-          error: `已解析出无水印视频直链（${videoUrl}），但浏览器跨域下载被拦截。你可以复制该直链下载视频后，选择本地视频进行扒图！`
-        };
-      }
-    }
-
-    const ogImageMatches = [...html.matchAll(/<meta\s+name="og:image"\s+content="([^"]+)"/gi)];
-    if (ogImageMatches.length > 0) {
-      const images = ogImageMatches
-        .map((m, idx) => {
-          const raw = m[1].replace(/&amp;/g, "&").replace(/^http:\/\//i, "https://");
-          return {
-            index: idx + 1,
-            originalUrl: raw,
-            proxyUrl: `https://wsrv.nl/?url=${encodeURIComponent(raw)}`
-          };
-        })
-        .filter(item => item.originalUrl.startsWith("http"));
-
-      if (images.length > 0) {
-        return {
-          ok: true,
-          mode: "images",
-          title,
-          images
+          error: `已解析出无水印视频直链（${videoUrl}），但浏览器跨域下载被拦截。建议使用电脑本地版「启动翻页扒图工具.bat」或手机 APK 一键解析！`
         };
       }
     }
 
     return {
       ok: false,
-      error: "小红书对该链接启用了登录/验证码保护，公共云节点无法直接读取。建议：① 先在手机上保存视频或录屏，再用左侧「选择手机相册视频」（100% 浏览器本地扒图，不受任何限制）；或 ② 在电脑上运行「启动翻页扒图工具.bat」配置 Cookie 解析！"
+      error: "小红书对该链接启用了登录/验证码保护，公共云节点无法直接读取。建议使用电脑本地版「启动翻页扒图工具.bat」或安卓 APK（免登录直出原图），或直接选择手机相册里的录屏/视频！"
     };
   }
 
@@ -550,18 +636,18 @@
       return;
     }
 
+    const cleanCookie = normalizeCookieInput(xhsCookieInput.value);
     btnParseUrl.disabled = true;
     btnParseUrl.textContent = "解析中...";
-    showStatus("正在解析小红书链接并获取无水印媒体资源，请稍候...", "info");
+    showStatus("正在解析小红书链接并获取无水印原画资源，请稍候...", "info");
 
     try {
       let data = null;
 
       if (isAndroidNativeApp && window.AndroidBridge.parseXhsShare) {
-        const jsonStr = window.AndroidBridge.parseXhsShare(text, xhsCookieInput.value.trim());
+        const jsonStr = window.AndroidBridge.parseXhsShare(text, cleanCookie);
         data = JSON.parse(jsonStr);
       } else {
-        // 先尝试请求本地 server.ps1 服务；若在 GitHub Pages 等静态网站则返回 404/405，自动切换纯前端云端跨域解析
         let localServerAvailable = false;
         if (location.protocol.startsWith("http") && !location.hostname.endsWith("github.io")) {
           try {
@@ -570,7 +656,7 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 text,
-                cookie: xhsCookieInput.value.trim()
+                cookie: cleanCookie
               })
             });
             if (resp.ok) {
@@ -591,10 +677,11 @@
       }
 
       if (data.mode === "video") {
-        showStatus(`✅ 已成功解析视频笔记《${data.title}》，正在自动识别翻页画面...`, "success");
-        loadVideoSource(data.videoUrl, data.title, true);
+        showStatus(`✅ 已成功解析无水印视频《${data.title}》，正在自动识别翻页画面...`, "success");
+        loadVideoSource(data.videoUrl, data.title, true, data.fallbackVideoUrl || "");
       } else if (data.mode === "images") {
-        showStatus(`✅ 检测到该链接为「图文笔记」《${data.title}》，已直接提取全部 ${data.images.length} 张原图！`, "success");
+        const noteTag = data.isSlidesNote ? "翻页配乐影集笔记" : "图文笔记";
+        showStatus(`✅ 已识别为「${noteTag}」《${data.title}》，已跳过水印视频流，直接拉取全部 ${data.images.length} 张无水印原画大图！`, "success");
         exportNameInput.value = data.title;
         await loadDirectImagesNote(data.images);
         switchMobileTab("gallery");
@@ -611,14 +698,19 @@
     extractedPages = [];
     for (let i = 0; i < images.length; i++) {
       const item = images[i];
-      const dataUrl = item.dataUrl || (await fetchImageAsDataUrl(item.proxyUrl || item.originalUrl));
+      let resObj;
+      if (item.dataUrl) {
+        resObj = { dataUrl: item.dataUrl, width: item.width || 0, height: item.height || 0 };
+      } else {
+        resObj = await fetchImageAsDataUrl(item.proxyUrl || item.originalUrl, item.fallbackUrl || "");
+      }
       extractedPages.push({
         id: pageIdCounter++,
         time: i,
         holdDuration: 0,
-        dataUrl,
-        width: 0,
-        height: 0,
+        dataUrl: resObj.dataUrl,
+        width: resObj.width || item.width || 0,
+        height: resObj.height || item.height || 0,
         selected: true,
         sourceType: "direct-image"
       });
@@ -626,19 +718,33 @@
     renderGallery();
   }
 
-  function fetchImageAsDataUrl(url) {
+  function fetchImageAsDataUrl(url, fallbackUrl = "") {
     return new Promise((resolve, reject) => {
-      const img = new Image();
-      img.crossOrigin = "anonymous";
-      img.onload = () => {
-        const c = document.createElement("canvas");
-        c.width = img.naturalWidth;
-        c.height = img.naturalHeight;
-        c.getContext("2d").drawImage(img, 0, 0);
-        resolve(c.toDataURL("image/png"));
+      const loadFrom = (src, allowFallback) => {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => {
+          const c = document.createElement("canvas");
+          c.width = img.naturalWidth;
+          c.height = img.naturalHeight;
+          c.getContext("2d").drawImage(img, 0, 0);
+          const fmt = exportFormatSelect.value === "jpg" ? "image/jpeg" : "image/png";
+          resolve({
+            dataUrl: c.toDataURL(fmt, fmt === "image/jpeg" ? 0.96 : undefined),
+            width: img.naturalWidth,
+            height: img.naturalHeight
+          });
+        };
+        img.onerror = err => {
+          if (allowFallback && fallbackUrl) {
+            loadFrom(fallbackUrl, false);
+          } else {
+            reject(err);
+          }
+        };
+        img.src = src;
       };
-      img.onerror = reject;
-      img.src = url;
+      loadFrom(url, true);
     });
   }
 
@@ -808,6 +914,67 @@
     return meanDiff * 0.4 + top15Diff * 0.6;
   }
 
+  function trimBlackBarsFromCanvas(srcCanvas) {
+    const w = srcCanvas.width;
+    const h = srcCanvas.height;
+    if (w < 40 || h < 40) return srcCanvas;
+
+    const ctx = srcCanvas.getContext("2d", { willReadFrequently: true });
+    const data = ctx.getImageData(0, 0, w, h).data;
+    const isDarkPixel = (x, y) => {
+      const idx = (y * w + x) * 4;
+      const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+      return r < 18 && g < 18 && b < 18 && (r + g + b) < 38;
+    };
+
+    const isBlackRow = y => {
+      let dark = 0, total = 0;
+      const step = Math.max(1, Math.floor(w / 80));
+      for (let x = 0; x < w; x += step) {
+        total++;
+        if (isDarkPixel(x, y)) dark++;
+      }
+      return dark / total >= 0.96;
+    };
+
+    const isBlackCol = (x, yStart, yEnd) => {
+      let dark = 0, total = 0;
+      const step = Math.max(1, Math.floor((yEnd - yStart) / 80));
+      for (let y = yStart; y < yEnd; y += step) {
+        total++;
+        if (isDarkPixel(x, y)) dark++;
+      }
+      return dark / total >= 0.96;
+    };
+
+    let top = 0, bottom = h - 1, left = 0, right = w - 1;
+    const maxCropY = Math.floor(h * 0.35);
+    const maxCropX = Math.floor(w * 0.35);
+
+    while (top < maxCropY && isBlackRow(top)) top++;
+    while (bottom > h - 1 - maxCropY && bottom > top + 20 && isBlackRow(bottom)) bottom--;
+    while (left < maxCropX && isBlackCol(left, top, bottom + 1)) left++;
+    while (right > w - 1 - maxCropX && right > left + 20 && isBlackCol(right, top, bottom + 1)) right--;
+
+    // 仅当检测到明显的黑边（>= 6 像素）时才执行裁剪
+    if (top < 6) top = 0;
+    if (h - 1 - bottom < 6) bottom = h - 1;
+    if (left < 6) left = 0;
+    if (w - 1 - right < 6) right = w - 1;
+
+    const newW = right - left + 1;
+    const newH = bottom - top + 1;
+    if ((newW === w && newH === h) || newW < w * 0.3 || newH < h * 0.3) {
+      return srcCanvas;
+    }
+
+    const out = document.createElement("canvas");
+    out.width = newW;
+    out.height = newH;
+    out.getContext("2d").drawImage(srcCanvas, left, top, newW, newH, 0, 0, newW, newH);
+    return out;
+  }
+
   async function captureFullResFrame(timeSec) {
     await seekVideoTo(timeSec);
     const vw = videoPlayer.videoWidth;
@@ -819,18 +986,22 @@
     const srcBottom = Math.round(vh * (1 - cropBottomRatio));
     const outH = Math.max(10, srcBottom - srcY);
 
-    const canvas = document.createElement("canvas");
+    let canvas = document.createElement("canvas");
     canvas.width = vw;
     canvas.height = outH;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     ctx.drawImage(videoPlayer, 0, srcY, vw, outH, 0, 0, vw, outH);
+
+    if (chkAutoTrimBlack && chkAutoTrimBlack.checked) {
+      canvas = trimBlackBarsFromCanvas(canvas);
+    }
 
     const fmt = exportFormatSelect.value === "jpg" ? "image/jpeg" : "image/png";
     const quality = fmt === "image/jpeg" ? 0.95 : undefined;
     return {
       dataUrl: canvas.toDataURL(fmt, quality),
-      width: vw,
-      height: outH
+      width: canvas.width,
+      height: canvas.height
     };
   }
 
@@ -1163,13 +1334,16 @@
       card.className = `page-card ${page.selected ? "selected" : ""}`;
 
       const isVideoFrame = page.sourceType !== "direct-image";
+      const resText = page.width && page.height ? `${page.width}×${page.height}` : "";
       const timeBadgeHtml = isVideoFrame
         ? `<span class="time-pill" data-action="seek" title="点击将视频跳转到该时间点">${formatTime(page.time)}</span>`
-        : `<span class="time-pill">原图 #${idx + 1}</span>`;
+        : `<span class="time-pill">无水印原图 #${idx + 1}</span>`;
 
       const holdBadgeHtml =
         isVideoFrame && page.holdDuration > 0
-          ? `<span class="hold-badge">停留 ${page.holdDuration.toFixed(1)}s</span>`
+          ? `<span class="hold-badge">${resText ? resText + " · " : ""}停留 ${page.holdDuration.toFixed(1)}s</span>`
+          : resText
+          ? `<span class="hold-badge">${resText} 原画</span>`
           : "";
 
       const nudgeBtnsHtml = isVideoFrame

@@ -79,7 +79,7 @@
               <textarea
                 id="xhsCookieInput"
                 rows="2"
-                placeholder="若网页端提示需要登录验证，可在浏览器打开 xiaohongshu.com 登录后，按 F12 在 Network 中复制 Cookie 粘贴至此（自动保存在本地）"
+                placeholder="多数链接现在已支持免 Cookie 直出无水印原图；如遇登录拦截，可在 Edge 的 Cookie-Editor 点 Export（Header String 或 JSON 均自动兼容）粘贴至此"
               ></textarea>
             </div>
           </details>
@@ -215,6 +215,13 @@
                 <strong id="valCropBottom">0%</strong>
               </div>
               <input type="range" id="rngCropBottom" min="0" max="30" step="0.5" value="0" />
+            </div>
+
+            <div class="param-item" style="grid-column: 1 / -1;">
+              <label class="param-label" style="cursor:pointer; justify-content:flex-start; gap:8px;">
+                <input type="checkbox" id="chkAutoTrimBlack" checked style="width:16px; height:16px; accent-color: var(--xhs-red);" />
+                <span>✨ 自动检测并裁除视频上下/左右纯黑边（仅切黑边，绝不误切人物头部）</span>
+              </label>
             </div>
           </div>
 

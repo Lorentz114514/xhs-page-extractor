@@ -1,4 +1,4 @@
-const CACHE_NAME = "xhs-page-extractor-v4";
+const CACHE_NAME = "xhs-page-extractor-v5";
 const ASSETS = [
   "./",
   "./index.html",

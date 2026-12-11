@@ -228,6 +228,131 @@ function Serve-FileWithRange {
     }
 }
 
+function Normalize-CookieHeader {
+    param([string]$RawCookie)
+    if ([string]::IsNullOrWhiteSpace($RawCookie)) { return "" }
+    $trimmed = $RawCookie.Trim()
+    # 自动兼容 Cookie-Editor 导出的 JSON 数组格式
+    if ($trimmed.StartsWith("[")) {
+        try {
+            $arr = $trimmed | ConvertFrom-Json
+            $pairs = @()
+            foreach ($c in $arr) {
+                if ($c.name -and $null -ne $c.value) {
+                    $pairs += "$($c.name)=$($c.value)"
+                }
+            }
+            if ($pairs.Count -gt 0) { return ($pairs -join "; ") }
+        } catch {}
+    }
+    return ($trimmed -replace "[\r\n]+", "")
+}
+
+function Extract-XhsCleanImageUrls {
+    param($ImageItem)
+    $rawUrl = ""
+    if ($ImageItem.urlDefault) { $rawUrl = [string]$ImageItem.urlDefault }
+    elseif ($ImageItem.url) { $rawUrl = [string]$ImageItem.url }
+    elseif ($ImageItem.urlPre) { $rawUrl = [string]$ImageItem.urlPre }
+    elseif ($ImageItem.infoList -and $ImageItem.infoList.Count -gt 0) {
+        $rawUrl = [string]$ImageItem.infoList[0].url
+    }
+    $rawUrl = $rawUrl -replace "&amp;", "&" -replace "\\u002F", "/" -replace "\\/", "/"
+
+    $key = ""
+    if ($ImageItem.fileId -and -not [string]::IsNullOrWhiteSpace([string]$ImageItem.fileId)) {
+        $key = ([string]$ImageItem.fileId).TrimStart('/')
+    } elseif ($ImageItem.traceId -and -not [string]::IsNullOrWhiteSpace([string]$ImageItem.traceId)) {
+        $key = ([string]$ImageItem.traceId).TrimStart('/')
+    } elseif ($rawUrl -match "xhscdn\.com/\d+/[a-f0-9]+/([^!?]+)") {
+        $key = $Matches[1].TrimStart('/')
+    } elseif ($rawUrl -match "xiaohongshu\.com/([^!?]+)") {
+        $key = $Matches[1].TrimStart('/')
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($key)) {
+        $primary = "https://sns-img-bd.xhscdn.com/$key"
+        $fallback1 = "https://ci.xiaohongshu.com/${key}?imageView2/2/w/0/format/png"
+        return @{
+            primary = $primary
+            fallback1 = $fallback1
+            fallback2 = $rawUrl
+            width = [int]($ImageItem.width)
+            height = [int]($ImageItem.height)
+        }
+    }
+
+    return @{
+        primary = $rawUrl
+        fallback1 = ""
+        fallback2 = ""
+        width = [int]($ImageItem.width)
+        height = [int]($ImageItem.height)
+    }
+}
+
+function Fetch-XhsHtml {
+    param(
+        [string]$Url,
+        [string]$UserAgent,
+        [string]$Cookie = ""
+    )
+    Add-Type -AssemblyName System.Net.Http
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $true
+    $handler.MaxAutomaticRedirections = 10
+    $handler.UseCookies = $false
+
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(20)
+    $client.DefaultRequestHeaders.Add("User-Agent", $UserAgent)
+    $client.DefaultRequestHeaders.Add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
+    $client.DefaultRequestHeaders.Add("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+    if (-not [string]::IsNullOrWhiteSpace($Cookie)) {
+        $client.DefaultRequestHeaders.Add("Cookie", $Cookie)
+    }
+    try {
+        $resp = $client.GetAsync($Url).GetAwaiter().GetResult()
+        $finalUri = $resp.RequestMessage.RequestUri.AbsoluteUri
+        $htmlBytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        $html = [System.Text.Encoding]::UTF8.GetString($htmlBytes)
+        return @{ finalUri = $finalUri; html = $html }
+    } finally {
+        $client.Dispose()
+    }
+}
+
+function Try-ParseInitialStateNote {
+    param([string]$Html, [string]$NoteId)
+    $m = [regex]::Match($Html, 'window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*</script>', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if (-not $m.Success) { return $null }
+    try {
+        $json = $m.Groups[1].Value -replace ':\s*undefined\b', ':null'
+        $state = $json | ConvertFrom-Json
+        # 1. 移动端 H5 结构 (discovery/item)
+        if ($state.noteData -and $state.noteData.data -and $state.noteData.data.noteData) {
+            return $state.noteData.data.noteData
+        }
+        # 2. PC 网页端结构 (explore)
+        if ($state.note -and $state.note.noteDetailMap) {
+            $map = $state.note.noteDetailMap
+            foreach ($prop in $map.PSObject.Properties) {
+                if ($prop.Value -and $prop.Value.note) {
+                    if ([string]::IsNullOrWhiteSpace($NoteId) -or $prop.Name -eq $NoteId -or $prop.Value.note.noteId -eq $NoteId) {
+                        return $prop.Value.note
+                    }
+                }
+            }
+            foreach ($prop in $map.PSObject.Properties) {
+                if ($prop.Value -and $prop.Value.note) {
+                    return $prop.Value.note
+                }
+            }
+        }
+    } catch {}
+    return $null
+}
+
 function Parse-XhsShareInput {
     param(
         [string]$InputText,
@@ -243,6 +368,7 @@ function Parse-XhsShareInput {
         return @{ ok = $false; error = "未能在输入文本中识别到有效链接（支持 xhslink.com 或 xiaohongshu.com 链接）" }
     }
     $targetUrl = $urlMatch.Value.TrimEnd('，', '。', '！', '？', ',', '.', '!', ')', '】', ']')
+    $cleanCookie = Normalize-CookieHeader -RawCookie $Cookie
 
     if ($targetUrl -match "\.mp4(\?|$)") {
         $fileId = "direct_" + [guid]::NewGuid().ToString("N").Substring(0, 8)
@@ -261,47 +387,177 @@ function Parse-XhsShareInput {
         }
     }
 
-    Add-Type -AssemblyName System.Net.Http
-    $handler = New-Object System.Net.Http.HttpClientHandler
-    $handler.AllowAutoRedirect = $true
-    $handler.MaxAutomaticRedirections = 10
-    $handler.UseCookies = $false
+    $mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+    $desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    $client = New-Object System.Net.Http.HttpClient($handler)
-    $client.Timeout = [TimeSpan]::FromSeconds(20)
-    $client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-    $client.DefaultRequestHeaders.Add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
-    $client.DefaultRequestHeaders.Add("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-    if (-not [string]::IsNullOrWhiteSpace($Cookie)) {
-        $client.DefaultRequestHeaders.Add("Cookie", $Cookie.Trim())
+    # 优先使用移动端 H5 UA 访问（discovery/item 免登录即可拿到完整 4K 原图列表与无水印视频源）
+    $fetchUrl = $targetUrl
+    if ($fetchUrl -match "xiaohongshu\.com/explore/([a-zA-Z0-9]+)(.*)") {
+        $fetchUrl = "https://www.xiaohongshu.com/discovery/item/$($Matches[1])$($Matches[2])"
     }
 
-    $resp = $client.GetAsync($targetUrl).GetAwaiter().GetResult()
-    $finalUri = $resp.RequestMessage.RequestUri.AbsoluteUri
-    $htmlBytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-    $html = [System.Text.Encoding]::UTF8.GetString($htmlBytes)
-    $client.Dispose()
+    $fetched = Fetch-XhsHtml -Url $fetchUrl -UserAgent $mobileUA -Cookie $cleanCookie
+    $finalUri = $fetched.finalUri
+    $html = $fetched.html
 
     $noteId = "xhs_" + (Get-Date -Format "HHmmss")
     if ($finalUri -match "/(?:explore|item|discovery/item)/([a-zA-Z0-9]+)") {
         $noteId = $Matches[1]
+    } elseif ($targetUrl -match "/(?:explore|item|discovery/item)/([a-zA-Z0-9]+)") {
+        $noteId = $Matches[1]
+    }
+
+    $noteObj = Try-ParseInitialStateNote -Html $html -NoteId $noteId
+
+    # 若移动端未解析到数据，回退用桌面端 UA + Cookie 访问原始链接
+    if (-not $noteObj) {
+        $fetched2 = Fetch-XhsHtml -Url $targetUrl -UserAgent $desktopUA -Cookie $cleanCookie
+        if ($fetched2.html -and $fetched2.html.Length -gt 0) {
+            $noteObj2 = Try-ParseInitialStateNote -Html $fetched2.html -NoteId $noteId
+            if ($noteObj2) {
+                $noteObj = $noteObj2
+                $finalUri = $fetched2.finalUri
+                $html = $fetched2.html
+            }
+        }
     }
 
     $title = "小红书笔记_$noteId"
-    $titleMatch = [regex]::Match($html, '<meta\s+name="og:title"\s+content="([^"]+)"', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    if (-not $titleMatch.Success) {
-        $titleMatch = [regex]::Match($html, '<title>([^<]+)</title>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    }
-    if ($titleMatch.Success) {
-        $title = ($titleMatch.Groups[1].Value -replace "\s*-\s*小红书.*$", "").Trim()
+    if ($noteObj -and -not [string]::IsNullOrWhiteSpace([string]$noteObj.title)) {
+        $title = ([string]$noteObj.title).Trim()
+    } else {
+        $titleMatch = [regex]::Match($html, '<meta\s+name="og:title"\s+content="([^"]+)"', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $titleMatch.Success) {
+            $titleMatch = [regex]::Match($html, '<title>([^<]+)</title>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        }
+        if ($titleMatch.Success) {
+            $title = ($titleMatch.Groups[1].Value -replace "\s*-\s*小红书.*$", "").Trim()
+        }
     }
 
+    # 从结构化 noteObj 精准提取（彻底杜绝抓到带头像/ID/黑边的 MINI_APP 水印流！）
+    if ($noteObj) {
+        $originVideoKey = ""
+        if ($noteObj.video -and $noteObj.video.consumer -and $noteObj.video.consumer.originVideoKey) {
+            $originVideoKey = ([string]$noteObj.video.consumer.originVideoKey) -replace "\\u002F", "/" -replace "\\/", "/"
+        }
+
+        $isSlidesPost = ($originVideoKey -match "^slides_simulate_post/")
+        $hasImageList = ($noteObj.imageList -and $noteObj.imageList.Count -gt 0)
+
+        # 【优先模式 1】如果是图文笔记、影集翻页配乐笔记 (slides_simulate_post)，或 imageList 包含 >= 2 张原图：
+        # 直接提取 100% 原画无水印图片（例如 2732x4096，完全无黑边、无裁切、无头像ID水印）！
+        if ($hasImageList -and ($noteObj.imageList.Count -ge 2 -or $noteObj.type -eq "normal" -or $isSlidesPost)) {
+            $imgList = @()
+            $idx = 1
+            foreach ($imgItem in $noteObj.imageList) {
+                $urls = Extract-XhsCleanImageUrls -ImageItem $imgItem
+                if ([string]::IsNullOrWhiteSpace($urls.primary)) { continue }
+                $proxyQs = "url=" + [System.Uri]::EscapeDataString($urls.primary)
+                if (-not [string]::IsNullOrWhiteSpace($urls.fallback1)) {
+                    $proxyQs += "&fb1=" + [System.Uri]::EscapeDataString($urls.fallback1)
+                }
+                if (-not [string]::IsNullOrWhiteSpace($urls.fallback2)) {
+                    $proxyQs += "&fb2=" + [System.Uri]::EscapeDataString($urls.fallback2)
+                }
+                $imgList += @{
+                    index = $idx
+                    originalUrl = $urls.primary
+                    proxyUrl = "/api/proxy-image?$proxyQs"
+                    width = $urls.width
+                    height = $urls.height
+                }
+                $idx++
+            }
+            if ($imgList.Count -gt 0) {
+                return @{
+                    ok = $true
+                    mode = "images"
+                    isSlidesNote = $isSlidesPost
+                    title = $title
+                    noteId = $noteId
+                    images = $imgList
+                }
+            }
+        }
+
+        # 【优先模式 2】真正的视频笔记：优先下载无水印原画源流 (originVideoKey)，再把 H264 流作为兼容回退
+        $cleanVideoUrl = ""
+        if (-not [string]::IsNullOrWhiteSpace($originVideoKey)) {
+            $cleanVideoUrl = "https://sns-video-bd.xhscdn.com/$($originVideoKey.TrimStart('/'))"
+        }
+
+        $h264MasterUrl = ""
+        if ($noteObj.video -and $noteObj.video.media -and $noteObj.video.media.stream) {
+            $stream = $noteObj.video.media.stream
+            if ($stream.h264 -and $stream.h264.Count -gt 0 -and $stream.h264[0].masterUrl) {
+                $h264MasterUrl = ([string]$stream.h264[0].masterUrl) -replace "&amp;", "&"
+            } elseif ($stream.h265 -and $stream.h265.Count -gt 0 -and $stream.h265[0].masterUrl) {
+                $h264MasterUrl = ([string]$stream.h265[0].masterUrl) -replace "&amp;", "&"
+            }
+        }
+
+        $primaryLocalUrl = ""
+        $fallbackLocalUrl = ""
+
+        if (-not [string]::IsNullOrWhiteSpace($cleanVideoUrl)) {
+            $cleanName = "${noteId}_clean.mp4"
+            $cleanPath = Join-Path $CacheRoot $cleanName
+            try {
+                $wc = New-Object System.Net.WebClient
+                $wc.Headers.Add("User-Agent", $desktopUA)
+                $wc.Headers.Add("Referer", "https://www.xiaohongshu.com/")
+                $wc.DownloadFile($cleanVideoUrl, $cleanPath)
+                if ((Get-Item $cleanPath).Length -gt 8192) {
+                    $primaryLocalUrl = "/cache/$cleanName"
+                }
+            } catch {}
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($h264MasterUrl)) {
+            $h264Name = "${noteId}_h264.mp4"
+            $h264Path = Join-Path $CacheRoot $h264Name
+            try {
+                $wc2 = New-Object System.Net.WebClient
+                $wc2.Headers.Add("User-Agent", $desktopUA)
+                $wc2.Headers.Add("Referer", "https://www.xiaohongshu.com/")
+                $wc2.DownloadFile($h264MasterUrl, $h264Path)
+                if ((Get-Item $h264Path).Length -gt 8192) {
+                    if ([string]::IsNullOrWhiteSpace($primaryLocalUrl)) {
+                        $primaryLocalUrl = "/cache/$h264Name"
+                    } else {
+                        $fallbackLocalUrl = "/cache/$h264Name"
+                    }
+                }
+            } catch {}
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($primaryLocalUrl)) {
+            return @{
+                ok = $true
+                mode = "video"
+                title = $title
+                noteId = $noteId
+                videoUrl = $primaryLocalUrl
+                fallbackVideoUrl = $fallbackLocalUrl
+                originalVideoUrl = if ($cleanVideoUrl) { $cleanVideoUrl } else { $h264MasterUrl }
+            }
+        }
+    }
+
+    # 兜底逻辑：如果未能解析 __INITIAL_STATE__，尝试正则提取 originVideoKey 或 og:video
     $videoUrl = $null
-    $ogVideoMatch = [regex]::Match($html, '<meta\s+name="og:video"\s+content="([^"]+)"', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    if ($ogVideoMatch.Success) {
-        $videoUrl = $ogVideoMatch.Groups[1].Value -replace "&amp;", "&"
+    $originKeyMatch = [regex]::Match($html, '"originVideoKey"\s*:\s*"([^"]+)"')
+    if ($originKeyMatch.Success) {
+        $okKey = $originKeyMatch.Groups[1].Value -replace "\\u002F", "/" -replace "\\/", "/"
+        $videoUrl = "https://sns-video-bd.xhscdn.com/$($okKey.TrimStart('/'))"
     }
-
+    if ([string]::IsNullOrWhiteSpace($videoUrl)) {
+        $ogVideoMatch = [regex]::Match($html, '<meta\s+name="og:video"\s+content="([^"]+)"', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($ogVideoMatch.Success) {
+            $videoUrl = $ogVideoMatch.Groups[1].Value -replace "&amp;", "&"
+        }
+    }
     if ([string]::IsNullOrWhiteSpace($videoUrl)) {
         $masterMatch = [regex]::Match($html, '"masterUrl"\s*:\s*"([^"]+)"')
         if ($masterMatch.Success) {
@@ -314,7 +570,7 @@ function Parse-XhsShareInput {
         $localVideoPath = Join-Path $CacheRoot $localVideoName
         try {
             $wc = New-Object System.Net.WebClient
-            $wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            $wc.Headers.Add("User-Agent", $desktopUA)
             $wc.Headers.Add("Referer", "https://www.xiaohongshu.com/")
             $wc.DownloadFile($videoUrl, $localVideoPath)
         } catch {
@@ -332,31 +588,6 @@ function Parse-XhsShareInput {
             noteId = $noteId
             videoUrl = "/cache/$localVideoName"
             originalVideoUrl = $videoUrl
-        }
-    }
-
-    $ogImages = [regex]::Matches($html, '<meta\s+name="og:image"\s+content="([^"]+)"', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    if ($ogImages.Count -gt 0) {
-        $imgList = @()
-        $idx = 1
-        foreach ($m in $ogImages) {
-            $rawImg = $m.Groups[1].Value -replace "&amp;", "&" -replace "\\u002F", "/"
-            if ($rawImg -notmatch "^https?://") { continue }
-            $imgList += @{
-                index = $idx
-                originalUrl = $rawImg
-                proxyUrl = "/api/proxy-image?url=" + [System.Uri]::EscapeDataString($rawImg)
-            }
-            $idx++
-        }
-        if ($imgList.Count -gt 0) {
-            return @{
-                ok = $true
-                mode = "images"
-                title = $title
-                noteId = $noteId
-                images = $imgList
-            }
         }
     }
 
@@ -470,18 +701,49 @@ try {
             }
 
             if ($path -eq "/api/proxy-image" -and $req.HttpMethod -eq "GET") {
-                $rawUrl = $req.QueryString["url"]
-                if ([string]::IsNullOrWhiteSpace($rawUrl)) {
+                $candidates = @(
+                    $req.QueryString["url"],
+                    $req.QueryString["fb1"],
+                    $req.QueryString["fb2"]
+                ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
+                if ($candidates.Count -eq 0) {
                     $res.StatusCode = 400
                     $res.OutputStream.Close()
                     continue
                 }
-                $wc = New-Object System.Net.WebClient
-                $wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                $wc.Headers.Add("Referer", "https://www.xiaohongshu.com/")
-                $imgBytes = $wc.DownloadData($rawUrl)
+
+                $imgBytes = $null
+                $detectedType = "image/jpeg"
+                foreach ($u in $candidates) {
+                    try {
+                        $wc = New-Object System.Net.WebClient
+                        $wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                        $wc.Headers.Add("Referer", "https://www.xiaohongshu.com/")
+                        $bytes = $wc.DownloadData($u)
+                        if ($bytes -and $bytes.Length -gt 512) {
+                            $imgBytes = $bytes
+                            $respCT = $wc.ResponseHeaders["Content-Type"]
+                            if (-not [string]::IsNullOrWhiteSpace($respCT)) {
+                                $detectedType = $respCT
+                            } elseif ($bytes.Length -gt 12 -and $bytes[0] -eq 0x52 -and $bytes[1] -eq 0x49 -and $bytes[8] -eq 0x57 -and $bytes[9] -eq 0x45) {
+                                $detectedType = "image/webp"
+                            } elseif ($bytes.Length -gt 4 -and $bytes[0] -eq 0x89 -and $bytes[1] -eq 0x50) {
+                                $detectedType = "image/png"
+                            }
+                            break
+                        }
+                    } catch {}
+                }
+
+                if (-not $imgBytes) {
+                    $res.StatusCode = 502
+                    $res.OutputStream.Close()
+                    continue
+                }
+
                 $res.StatusCode = 200
-                $res.ContentType = "image/jpeg"
+                $res.ContentType = $detectedType
                 $res.Headers.Add("Access-Control-Allow-Origin", "*")
                 $res.ContentLength64 = $imgBytes.Length
                 $res.OutputStream.Write($imgBytes, 0, $imgBytes.Length)
